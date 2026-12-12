@@ -9,7 +9,7 @@ pushes them as 1-bit images, with a web dashboard to control it.
 - 🔄 **Auto rotation** - Cycles through enabled scenes on an interval
 - 🌐 **Web dashboard** - Enable/configure scenes, rotation, notifications
 - 👁️ **Live preview** - Shows exactly what is on the display right now
-- 🔔 **Notifications** - Push messages over the API, they take priority
+- 🔔 **Notifications** - Priority-ranked unread messages with bounded rendering and expiry cleanup
 - 🖼️ **Images & text** - Send any image or a text message
 - 🧱 **Layouts** - Compose a screen from blocks (header, text, list, ...) as JSON
 - 🤖 **MCP** - Claude (claude.ai, the apps, Claude Code) controls the display
@@ -48,8 +48,11 @@ Variables (in `.env` or the environment):
 | `ESP32_IP` | `192.168.1.231` | Display address (can also be changed in the UI) |
 | `TZ` | `Europe/Vilnius` | Timezone for the clock and timestamps |
 | `DOCKER_NETWORK_MODE` | `bridge` | `host` gives the container direct LAN access on Linux |
-| `MCP_TOKEN` | (empty) | Bearer token for the MCP endpoint `/mcp/`; empty turns MCP off |
-| `MCP_MIN_PUSH_SECONDS` | `10` | Minimum time between display updates made over MCP |
+| `MCP_TOKEN` | (empty) | Bearer token for `/mcp/`; without it MCP is off unless explicitly public |
+| `MCP_PUBLIC` | `false` | Only `true` enables unauthenticated MCP; ignores bearer authentication |
+| `MCP_ALLOWED_HOSTS` | Localhost, loopback and Docker service names | Comma-separated Host allowlist; add the exact public hostname and any required port |
+| `MCP_ALLOWED_ORIGINS` | Local HTTP origins on port 8000 | Comma-separated browser Origin allowlist; missing Origin is allowed, empty/duplicate Origin is rejected |
+| `MCP_MIN_PUSH_SECONDS` | `10` | Minimum MCP refresh interval (cannot be set below 10); cleanup respects it too |
 | `CLOUDFLARE_TUNNEL_TOKEN` | (empty) | For the optional `cloudflared` service (`--profile tunnel`) |
 
 Settings are stored in `server/data/scene_config.json`. To keep an existing
@@ -64,7 +67,17 @@ Open browser: **http://localhost:8000** (interactive API docs at `/docs`)
 
 Scene settings (API keys, city, ...) are edited in the web dashboard and saved
 to `scene_config.json`. That file contains secrets, so it is gitignored. Set
-`SCENE_CONFIG=/path/to/file.json` to store it elsewhere.
+`SCENE_CONFIG=/path/to/file.json` to store it elsewhere. Native startup loads
+`.env` next to `app.py` before reading settings; process environment values,
+including empty ones, take precedence.
+
+MCP fails closed by default. Keep a generated bearer token and explicit Host/Origin
+allowlists; use reserved examples such as `epaper.example` when sharing config.
+`MCP_PUBLIC=true` is an explicit risk: anyone who can reach `/mcp/` can use its
+ordinary display and state-changing tools, even without a token. Public MCP
+cannot run the paid digest or enable its paid schedule. Its push limits still
+apply. The unauthenticated REST API and dashboard belong on a trusted LAN;
+tunnel requests may only reach `/mcp/`, not the rest of the server.
 
 ## API Endpoints
 
@@ -96,6 +109,37 @@ to `scene_config.json`. That file contains secrets, so it is gitignored. Set
 
 Anything sent manually stays on the display for a full rotation interval, or
 for `hold_minutes` where an endpoint takes it.
+
+### Notification and rotation policy
+
+- Display candidates are unread, unexpired notices, ranked **high → normal → low**,
+  newest first within priority, then highest stable ID for ties. Ranking precedes
+  the configured limit. API/MCP history keeps insertion order and includes read
+  entries until expiry or clear; IDs keep increasing across clear/restart.
+- The 250×122 frame has at most two complete rows, pixel-fitted titles/bodies,
+  separate timestamps and an overflow count covering all eligible unread items.
+  Cached previews re-read local notification state, so read/clear/add/expiry are
+  reflected without a device refresh.
+- Normal/low notices do not freeze other scenes. High notices preempt automatic
+  selection only when Notifications is enabled **and included in the order**.
+  All automatic notices, including high, wait behind manual image holds.
+  Explicit `show_now` or show-scene requests remain manual overrides.
+- Adding a notice with rotation stopped stores it only. A separate cancellable
+  watcher cleans up a notification frame that was actually delivered when a
+  visible notice expires, is read or is cleared—even with rotation stopped and
+  without a foreground GET. It may show another eligible local notice or a
+  neutral white frame, never fetch a different scene in the background. It does
+  not own preview-only frames or a superseding manual image.
+- Cleanup is coalesced behind the minimum refresh interval, cross-throttled with
+  MCP attempts, and ownership/content eligibility is checked again inside the
+  device send lock. A failed cleanup gets one best-effort attempt per owned
+  frame, with no automatic retry storm; last-sent evidence remains unchanged.
+  Offline or powered-down e-paper cannot be erased remotely. Cleanup ownership
+  is in memory: a server restart does not claim an unknown pre-existing frame.
+- Stop, manual sends and scene/order changes invalidate queued automatic work.
+  A saved order is a deliberate subset (including `[]`); new/omitted scenes are
+  not silently added after restart. An absent order key uses the default order.
+  Enabling a scene alone does not insert it into an explicitly restricted order.
 
 ## Examples
 
@@ -165,6 +209,20 @@ about cut-off text. Display updates over MCP are limited to one per
 
 Connecting Claude Code and claude.ai (through a Cloudflare Tunnel) is
 described in [../DEPLOY.md](../DEPLOY.md), section 4.
+
+## Tests
+
+With dependencies from `requirements.txt` already available, run from `server/`:
+
+```bash
+python -B -m unittest discover -s tests -v
+```
+
+Run tests in a clean source copy with no `.env`, runtime JSON or API keys, and
+`ESP32_IP=127.0.0.1`. Fixtures use disposable local state, controlled clocks,
+transport barriers and isolated loopback servers—not a real display or paid
+providers. The suite covers MCP authentication/public limits, native environment
+loading, dashboard/SDK smoke, frame round trips and notification/rotation races.
 
 ## Adding a Scene
 

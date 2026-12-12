@@ -51,9 +51,11 @@ landscape) on the owner's desk in their homelab.
   notifications, clock, ...). What you show stays up for one rotation interval, or
   for hold_minutes, then the rotation continues.
 - Pick the tool by intent: show_message for a quick note; notify for something the
-  owner should act on (unread notifications take over the display until read);
+  owner should act on (only high-priority unread notices preempt rotation);
   show_layout for a custom screen (check it with preview_layout first);
   set_agent_scene for content that should keep coming back in the rotation.
+- All automatic notifications wait behind manual holds. notify without show_now
+  only stores data when rotation is paused; explicit show_now is a manual override.
 - The fonts have Latin letters (Lithuanian too), digits and common symbols
   (• … ° € → ✓) but no emoji, which are removed.
 - Tools that change the display return a picture of the result. Look at it and at
@@ -330,40 +332,40 @@ def build_mcp(ctx: ServerContext, *, public: bool = False) -> MCPServer:
 
     @mcp.tool(annotations=CHANGES_DISPLAY)
     async def notify(
-        title: Annotated[str, Field(max_length=60, description="About 20 characters are shown")],
-        message: Annotated[str, Field(max_length=500, description="About 28 characters are shown in the list")],
+        title: Annotated[str, Field(max_length=60, description="Title is pixel-fitted beside the timestamp")],
+        message: Annotated[str, Field(max_length=500, description="Body is pixel-fitted to a complete notification row")],
         priority: Literal["low", "normal", "high"] = "normal",
         expires_in_minutes: Annotated[Optional[int], Field(gt=0, le=10080, description="Remove it after this long, read or not")] = None,
         show_now: Annotated[bool, Field(description="Show the Notifications scene right away instead of at the next rotation")] = False,
     ) -> list:
-        """Add a notification. While there are unread notifications the display shows
-        them instead of rotating, so use this for things the owner should act on and
-        set expires_in_minutes for anything time-bound. For a passing note use
-        show_message."""
+        """Store a notification; only unread high priority preempts enabled rotation.
+        Manual holds win over all automatic notices. show_now explicitly overrides
+        the current image. Set expires_in_minutes for time-bound content; displayed
+        expired/read/cleared notices get best-effort, rate-limited local cleanup."""
         added = NotificationsScene.add_notification(title, message, priority, expires_in_minutes)
         scene = get_scene("notifications")
         warnings = []
-        if len(title) > 20:
-            warnings.append(f"The display shows the title as '{title[:20]}'")
-        if len(message) > 28:
-            warnings.append(f"The display shows the message as '{message[:28]}...'")
-        if not scene.config.enabled:
-            warnings.append("The Notifications scene is off, so it won't appear on the display "
-                            "(turn it on with set_scene_enabled)")
+        if len(title) > 20 or len(message) > 28:
+            warnings.append("Notification text is pixel-fitted; preview_scene shows any truncation.")
+        manager = ctx.scene_manager()
+        if not scene.config.enabled or scene.id not in manager.rotation_order:
+            warnings.append("Notifications are outside the enabled rotation; explicit show requests are still allowed.")
 
         text = f"Notification {added['id']} added, {NotificationsScene.get_unread_count()} unread."
         if show_now:
             img = await scene.generate(gen)
             await push(img, scene_content(scene))
             return result(img, f"{text} Shown now.", warnings)
-        manager = ctx.scene_manager()
-        if scene.config.enabled and manager.rotation_enabled:
-            text += f" It appears at the next rotation, in about {manager.get_status()['next_rotation_in']:.0f} s."
+        if scene.config.enabled and scene.id in manager.rotation_order and manager.rotation_enabled:
+            next_in = manager.get_status()['next_rotation_in']
+            text += " It is eligible for rotation after any manual hold."
+            if next_in is not None:
+                text += f" Next rotation in about {next_in:.0f} s."
         return ["\n".join([text] + [f"Warning: {w}" for w in warnings])]
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True))
     async def mark_notification_read(notification_id: int) -> str:
-        """Mark a notification as read, so it stops taking over the display."""
+        """Mark a notification read; an owned display frame is cleaned up after the refresh limit."""
         if not NotificationsScene.mark_read(notification_id):
             raise ToolError(f"No notification {notification_id}")
         return f"Marked as read, {NotificationsScene.get_unread_count()} unread left."

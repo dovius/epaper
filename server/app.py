@@ -33,7 +33,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 load_dotenv(Path(__file__).parent / ".env", override=False)
 
 from layout import Block, HeaderBlock, TextBlock, layout_name, render_layout
-from mcp_server import BearerAuth, ServerContext, TunnelGuard, build_mcp
+from mcp_server import BearerAuth, MIN_PUSH_SECONDS, ServerContext, TunnelGuard, build_mcp
 from scene_manager import SceneManager
 from scenes import NotificationsScene, SystemScene
 
@@ -257,32 +257,45 @@ send_lock = asyncio.Lock()
 # ESP32 Communication
 # ============================================================================
 
-async def send_to_esp32(data: bytes, content: Optional[dict] = None) -> dict:
+async def send_to_esp32(data: bytes, content: Optional[dict] = None, *, guard=None) -> Optional[dict]:
     """Send raw image data to ESP32 and remember it as the last image"""
     global last_image, last_update, last_content, last_refresh_ms
 
     url = f"http://{device_config.ip}:{device_config.port}/api/display/raw"
 
+    if guard is None and scene_manager:
+        scene_manager.reset_timer()  # Invalidate automatic work before a manual send queues.
     async with send_lock:
+        if guard is not None and not guard():
+            return None
+        if scene_manager and (content or {}).get('source') == 'mcp':
+            scene_manager.check_mcp_push()
         started = time.perf_counter()
-        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-            response = await client.post(
-                url,
-                content=data,
-                headers={"Content-Type": "application/octet-stream"}
-            )
-            response.raise_for_status()
+        try:
+            async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+                response = await client.post(
+                    url,
+                    content=data,
+                    headers={"Content-Type": "application/octet-stream"}
+                )
+                response.raise_for_status()
+            result = response.json()
+        finally:
+            if scene_manager:
+                scene_manager.record_attempt(content)
         last_refresh_ms = round((time.perf_counter() - started) * 1000)
-
-    last_image = data
-    last_update = datetime.now()
-    last_content = content
-    return response.json()
+        last_image = data
+        last_update = datetime.now()
+        last_content = {k: v for k, v in content.items() if not k.startswith('_')} if content else None
+        if scene_manager:
+            scene_manager.record_display(content)
+        return result
 
 
 async def push_image(img: Image.Image, content: dict, hold_minutes: Optional[float] = None) -> dict:
     """Send an image on request (web UI, API, MCP). It stays up for a full
     rotation interval, or for hold_minutes."""
+    content = {**content, '_notification_ids': img.info.get('notification_ids', ())}
     result = await send_to_esp32(generator.to_raw_bytes(img), content)
     scene_manager.hold(hold_minutes)
     return result
@@ -369,7 +382,8 @@ async def lifespan(app: FastAPI):
     # Initialize
     SystemScene.init_start_time()
     scene_manager = SceneManager(generator)
-    scene_manager.set_send_callback(send_to_esp32)
+    scene_manager.set_send_callback(send_to_esp32, MIN_PUSH_SECONDS)
+    scene_manager.start()
     
     # Start rotation if enabled
     if scene_manager.rotation_enabled:
@@ -385,13 +399,13 @@ async def lifespan(app: FastAPI):
     logger.info("E-Paper server started")
     
     # The mounted MCP app's own lifespan doesn't run, so start its sessions here
-    async with mcp.session_manager.run():
-        yield
-    
-    # Cleanup
-    digest_task.cancel()
-    if scene_manager:
-        scene_manager.stop_rotation()
+    try:
+        async with mcp.session_manager.run():
+            yield
+    finally:
+        digest_task.cancel()
+        await asyncio.gather(digest_task, return_exceptions=True)
+        await scene_manager.close()
     
     logger.info("E-Paper server stopped")
 

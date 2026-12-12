@@ -26,8 +26,13 @@ Dockerfile
 *.log
 .DS_Store
 scene_config.json
+notifications.json
+agent_scene.json
+digest.json
+*.json.tmp
 data/
 .env
+.env.*
 
 # Development
 *.md
