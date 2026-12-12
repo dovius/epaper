@@ -19,13 +19,21 @@ from pathlib import Path
 from typing import Optional
 
 import httpx
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, UploadFile, File, Form
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from mcp.server.transport_security import TransportSecuritySettings
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+# Native services need no ExecStart change. Explicit process/unit settings win.
+# Load before local imports, which also read MCP_MIN_PUSH_SECONDS/SCENE_CONFIG.
+load_dotenv(Path(__file__).parent / ".env", override=False)
+
+from layout import Block, HeaderBlock, TextBlock, layout_name, render_layout
+from mcp_server import BearerAuth, MIN_PUSH_SECONDS, ServerContext, TunnelGuard, build_mcp
 from scene_manager import SceneManager
 from scenes import NotificationsScene, SystemScene
 
@@ -43,6 +51,19 @@ FRAME_BUFFER_SIZE = ((DISPLAY_WIDTH + 7) // 8) * DISPLAY_HEIGHT
 ESP32_DEFAULT_IP = os.environ.get("ESP32_IP", "192.168.1.231")
 TIMEOUT = 30
 
+# MCP stays off without a token unless public access is explicitly enabled.
+MCP_TOKEN = os.environ.get("MCP_TOKEN", "")
+MCP_PUBLIC = os.environ.get("MCP_PUBLIC", "false").strip().lower() == "true"
+# Comma-separated allowlists. Public/LAN addresses must be explicitly configured.
+MCP_ALLOWED_HOSTS = [value.strip() for value in os.environ.get(
+    "MCP_ALLOWED_HOSTS",
+    "localhost,localhost:*,127.0.0.1,127.0.0.1:*,[::1],[::1]:*,epaper-server,epaper-server:*",
+).split(",") if value.strip()]
+MCP_ALLOWED_ORIGINS = [value.strip() for value in os.environ.get(
+    "MCP_ALLOWED_ORIGINS",
+    "http://localhost:8000,http://127.0.0.1:8000,http://epaper-server:8000",
+).split(",") if value.strip()]
+
 FONTS_DIR = Path(__file__).parent / "fonts"
 
 
@@ -57,6 +78,7 @@ class DeviceConfig(BaseModel):
 
 class SceneConfigUpdate(BaseModel):
     enabled: Optional[bool] = None
+    in_rotation: Optional[bool] = None
     interval: Optional[int] = None
     priority: Optional[int] = None
     settings: Optional[dict] = None
@@ -66,6 +88,13 @@ class NotificationCreate(BaseModel):
     title: str
     message: str
     priority: str = "normal"
+    expires_in_minutes: Optional[int] = Field(None, gt=0, le=10080)
+    show_now: bool = False
+
+
+class LayoutRequest(BaseModel):
+    blocks: list[Block] = Field(max_length=20)
+    hold_minutes: Optional[float] = Field(None, gt=0, le=1440)
 
 
 # ============================================================================
@@ -158,42 +187,33 @@ class ImageGenerator:
         draw.line([(0, y), (self.width, y)], fill=0, width=1)
         return img
     
+    def render_message(self, title: str, message: str,
+                       timestamp: Optional[str] = None) -> tuple[Image.Image, list[str]]:
+        """Message card: title bar (with the time on the right) and wrapped text.
+        Also returns warnings about text that didn't fit (see layout.py)."""
+        return render_layout([
+            HeaderBlock.model_construct(text=title, right=timestamp),
+            TextBlock.model_construct(text=message),
+        ], self)
+    
     def draw_notification(self, title: str, message: str, 
                           timestamp: Optional[str] = None) -> Image.Image:
         """Draw a notification card"""
-        img = self.create_blank()
-        self.draw_header(img, title)
+        return self.render_message(title, message, timestamp)[0]
+    
+    def fit_image(self, data: bytes) -> Image.Image:
+        """Decode an uploaded image and fit it to the display (scaled, white borders)"""
+        img = Image.open(io.BytesIO(data))
+        img = ImageOps.exif_transpose(img)
         
-        draw = ImageDraw.Draw(img)
-        font = self.get_font(18, "medium")
+        # Transparent areas should end up white, not black
+        if img.has_transparency_data:
+            img = img.convert('RGBA')
+            img = Image.alpha_composite(Image.new('RGBA', img.size, 'white'), img)
         
-        # Word wrap
-        words = message.split()
-        lines = []
-        current_line = ""
-        
-        for word in words:
-            test_line = f"{current_line} {word}".strip()
-            bbox = font.getbbox(test_line)
-            if bbox[2] < self.width - 16:
-                current_line = test_line
-            else:
-                if current_line:
-                    lines.append(current_line)
-                current_line = word
-        if current_line:
-            lines.append(current_line)
-        
-        y = 28
-        for line in lines[:5]:
-            draw.text((8, y), line, font=font, fill=0)
-            y += 20
-        
-        if timestamp:
-            font_small = self.get_font(14, "mono")
-            draw.text((8, self.height - 18), timestamp, font=font_small, fill=0)
-        
-        return img
+        img = ImageOps.pad(img.convert('L'), (self.width, self.height),
+                           method=Image.Resampling.LANCZOS, color=255)
+        return img.convert('1')  # Dithered, better for photos than a threshold
     
     def to_1bit(self, img: Image.Image) -> Image.Image:
         """Convert to pure black/white exactly as the panel shows it"""
@@ -210,16 +230,23 @@ class ImageGenerator:
         return img.tobytes()
 
 
+def frame_to_image(frame: bytes) -> Image.Image:
+    """The landscape image a raw frame shows"""
+    return Image.frombytes('1', (DISPLAY_WIDTH, DISPLAY_HEIGHT), frame).rotate(90, expand=True)
+
+
 # ============================================================================
 # Global State
 # ============================================================================
 
 generator = ImageGenerator()
 device_config = DeviceConfig()
+device_generation = 0
 scene_manager: Optional[SceneManager] = None
 last_image: Optional[bytes] = None
 last_update: Optional[datetime] = None
-# What the last image shows: {"kind": "scene"|"message"|"image"|"blank", "name", "scene_id"}
+# What the last image shows: {"kind": "scene"|"message"|"image"|"layout"|"blank",
+# "name", "scene_id", "source": "api"|"mcp"|"rotation"}
 last_content: Optional[dict] = None
 # How long the last POST took: transfer + the ESP32's panel refresh
 last_refresh_ms: Optional[int] = None
@@ -232,39 +259,69 @@ send_lock = asyncio.Lock()
 # ESP32 Communication
 # ============================================================================
 
-async def send_to_esp32(data: bytes, content: Optional[dict] = None) -> dict:
+async def send_to_esp32(data: bytes, content: Optional[dict] = None, *, guard=None) -> Optional[dict]:
     """Send raw image data to ESP32 and remember it as the last image"""
     global last_image, last_update, last_content, last_refresh_ms
 
-    url = f"http://{device_config.ip}:{device_config.port}/api/display/raw"
-
+    target_generation = device_generation
+    if guard is None and scene_manager:
+        scene_manager.reset_timer()  # Invalidate automatic work before a manual send queues.
     async with send_lock:
+        if target_generation != device_generation:
+            if guard is not None:
+                return None
+            raise RuntimeError("Display target changed while this image was queued; send it again for the new target.")
+        if guard is not None and not guard():
+            return None
+        url = f"http://{device_config.ip}:{device_config.port}/api/display/raw"
+        if scene_manager and (content or {}).get('source') == 'mcp':
+            scene_manager.check_mcp_push()
         started = time.perf_counter()
-        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-            response = await client.post(
-                url,
-                content=data,
-                headers={"Content-Type": "application/octet-stream"}
-            )
-            response.raise_for_status()
+        try:
+            async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+                response = await client.post(
+                    url,
+                    content=data,
+                    headers={"Content-Type": "application/octet-stream"}
+                )
+                response.raise_for_status()
+            result = response.json()
+        finally:
+            if scene_manager:
+                scene_manager.record_attempt(content)
         last_refresh_ms = round((time.perf_counter() - started) * 1000)
+        last_image = data
+        last_update = datetime.now()
+        last_content = {k: v for k, v in content.items() if not k.startswith('_')} if content else None
+        if scene_manager:
+            scene_manager.record_display(content)
+        return result
 
-    last_image = data
-    last_update = datetime.now()
-    last_content = content
-    return response.json()
+
+async def push_image(img: Image.Image, content: dict, hold_minutes: Optional[float] = None) -> dict:
+    """Send an image on request (web UI, API, MCP). It stays up for a full
+    rotation interval, or for hold_minutes."""
+    content = {**content, '_notification_ids': img.info.get('notification_ids', ())}
+    result = await send_to_esp32(generator.to_raw_bytes(img), content)
+    scene_manager.hold(hold_minutes)
+    return result
 
 
-async def display_image(img: Image.Image, content: Optional[dict] = None) -> dict:
-    """Send an image to the display on user request (API/web UI)"""
+async def display_image(img: Image.Image, content: dict, hold_minutes: Optional[float] = None) -> dict:
+    """push_image for the REST API: errors become HTTP 500"""
     try:
-        result = await send_to_esp32(generator.to_raw_bytes(img), content)
+        result = await push_image(img, {**content, "source": "api"}, hold_minutes)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e) or type(e).__name__)
-
-    # Keep the manually chosen image up for a full rotation interval
-    scene_manager.reset_timer()
     return {"status": "ok", "result": result}
+
+
+def png_preview(img: Image.Image) -> bytes:
+    """PNG of an image as the panel shows it (black/white), scaled 2x for screens"""
+    img = generator.to_1bit(img)
+    buf = io.BytesIO()
+    img.resize((img.width * 2, img.height * 2), Image.Resampling.NEAREST).save(buf, format='PNG')
+    return buf.getvalue()
 
 
 def scene_content(scene) -> dict:
@@ -294,6 +351,32 @@ async def get_esp32_status() -> dict:
 
 
 # ============================================================================
+# MCP
+# ============================================================================
+
+mcp = build_mcp(ServerContext(
+    generator=generator,
+    scene_manager=lambda: scene_manager,
+    push_image=push_image,
+    display_info=display_info,
+    device_status=get_esp32_status,
+    device_address=lambda: f"{device_config.ip}:{device_config.port}",
+    last_frame=lambda: frame_to_image(last_image) if last_image else None,
+    png_preview=png_preview,
+), public=MCP_PUBLIC)
+# Clients use /mcp/ (with the slash). Validate Host and any supplied Origin in
+# both modes. Non-browser clients such as ChatGPT may omit Origin.
+mcp_app = mcp.streamable_http_app(
+    streamable_http_path="/",
+    transport_security=TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=MCP_ALLOWED_HOSTS,
+        allowed_origins=MCP_ALLOWED_ORIGINS,
+    ),
+)
+
+
+# ============================================================================
 # App Lifecycle
 # ============================================================================
 
@@ -305,19 +388,30 @@ async def lifespan(app: FastAPI):
     # Initialize
     SystemScene.init_start_time()
     scene_manager = SceneManager(generator)
-    scene_manager.set_send_callback(send_to_esp32)
+    scene_manager.set_send_callback(send_to_esp32, MIN_PUSH_SECONDS)
+    scene_manager.start()
     
     # Start rotation if enabled
     if scene_manager.rotation_enabled:
         scene_manager.start_rotation()
+    digest_task = asyncio.create_task(scene_manager.scenes['digest'].schedule_loop())
     
+    if MCP_PUBLIC:
+        logger.warning("MCP PUBLIC at /mcp/: no authentication; refresh_digest is disabled")
+    elif MCP_TOKEN:
+        logger.info("MCP enabled at /mcp/")
+    else:
+        logger.info("MCP disabled: set MCP_TOKEN to enable /mcp/")
     logger.info("E-Paper server started")
     
-    yield
-    
-    # Cleanup
-    if scene_manager:
-        scene_manager.stop_rotation()
+    # The mounted MCP app's own lifespan doesn't run, so start its sessions here
+    try:
+        async with mcp.session_manager.run():
+            yield
+    finally:
+        digest_task.cancel()
+        await asyncio.gather(digest_task, return_exceptions=True)
+        await scene_manager.close()
     
     logger.info("E-Paper server stopped")
 
@@ -342,6 +436,10 @@ static_dir = Path(__file__).parent / "static"
 static_dir.mkdir(exist_ok=True)
 if static_dir.exists():
     app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+
+app.mount("/mcp", BearerAuth(mcp_app, MCP_TOKEN, public=MCP_PUBLIC))
+# Through the Cloudflare tunnel only /mcp/ is reachable
+app.add_middleware(TunnelGuard)
 
 
 # ============================================================================
@@ -373,10 +471,16 @@ async def api_device_status():
 
 @app.post("/api/device/config")
 async def api_device_config(config: DeviceConfig):
-    """Update device configuration"""
-    global device_config
-    device_config = config
-    return {"status": "ok", "config": config.model_dump()}
+    """Change targets under the transport lock without inheriting another panel's frame."""
+    global device_config, device_generation, last_image, last_update, last_content, last_refresh_ms
+    async with send_lock:
+        if (config.ip, config.port) != (device_config.ip, device_config.port):
+            device_config = config
+            device_generation += 1
+            last_image = last_update = last_content = last_refresh_ms = None
+            if scene_manager:
+                scene_manager.retire_display()
+        return {"status": "ok", "config": device_config.model_dump()}
 
 
 @app.get("/api/device/config")
@@ -441,13 +545,7 @@ async def api_preview_scene(scene_id: str, cached: bool = False):
     else:
         img = await scene_manager.render_scene(scene_id)
 
-    img = generator.to_1bit(img)
-    buf = io.BytesIO()
-    preview = img.resize((img.width * 2, img.height * 2), Image.Resampling.NEAREST)
-    preview.save(buf, format='PNG')
-    buf.seek(0)
-    
-    return StreamingResponse(buf, media_type="image/png")
+    return Response(png_preview(img), media_type="image/png")
 
 
 # ============================================================================
@@ -511,6 +609,13 @@ async def api_set_interval(interval: int):
     return {"status": "ok", "interval": scene_manager.rotation_interval}
 
 
+@app.post("/api/rotation/resume")
+async def api_resume_rotation():
+    """End a hold (an image shown with hold_minutes) and continue rotating"""
+    scene_manager.release_hold()
+    return {"status": "ok"}
+
+
 @app.put("/api/rotation/order")
 async def api_set_order(order: list[str]):
     """Update scene rotation order"""
@@ -527,20 +632,25 @@ async def api_set_order(order: list[str]):
 async def api_get_notifications():
     """Get all notifications"""
     return {
-        "notifications": NotificationsScene._notifications,
+        "notifications": NotificationsScene.get_notifications(),
         "unread_count": NotificationsScene.get_unread_count(),
     }
 
 
 @app.post("/api/notifications")
 async def api_add_notification(notif: NotificationCreate):
-    """Add a notification"""
-    NotificationsScene.add_notification(
+    """Add a notification. show_now=true sends the Notifications scene right away
+    instead of at the next rotation."""
+    added = NotificationsScene.add_notification(
         title=notif.title,
         message=notif.message,
         priority=notif.priority,
+        expires_in_minutes=notif.expires_in_minutes,
     )
-    return {"status": "ok", "unread_count": NotificationsScene.get_unread_count()}
+    if notif.show_now:
+        scene = scene_manager.scenes['notifications']
+        await display_image(await scene.generate(generator), scene_content(scene))
+    return {"status": "ok", "id": added['id'], "unread_count": NotificationsScene.get_unread_count()}
 
 
 @app.delete("/api/notifications")
@@ -553,8 +663,23 @@ async def api_clear_notifications():
 @app.post("/api/notifications/{notif_id}/read")
 async def api_mark_notification_read(notif_id: int):
     """Mark notification as read"""
-    NotificationsScene.mark_read(notif_id)
+    if not NotificationsScene.mark_read(notif_id):
+        raise HTTPException(status_code=404, detail="Notification not found")
     return {"status": "ok"}
+
+
+@app.post("/api/digest/run")
+async def api_run_digest():
+    """Write a new AI digest now (Claude API with web search, costs a little)"""
+    scene = scene_manager.scenes['digest']
+    problem = scene.not_ready()
+    if problem:
+        raise HTTPException(status_code=400, detail=problem)
+    try:
+        state = await scene.run()
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=str(e) or type(e).__name__)
+    return {"status": "ok", "digest": state}
 
 
 # ============================================================================
@@ -586,21 +711,29 @@ async def api_display_text(
 async def api_display_image(file: UploadFile = File(...)):
     """Upload and display custom image (scaled to fit, white borders)"""
     try:
-        img = Image.open(io.BytesIO(await file.read()))
-        img = ImageOps.exif_transpose(img)
-    
-        # Transparent areas should end up white, not black
-        if img.has_transparency_data:
-            img = img.convert('RGBA')
-            img = Image.alpha_composite(Image.new('RGBA', img.size, 'white'), img)
-        
-        img = ImageOps.pad(img.convert('L'), (generator.width, generator.height),
-                           method=Image.Resampling.LANCZOS, color=255)
-        img = img.convert('1')  # Dithered, better for photos than a threshold
+        img = generator.fit_image(await file.read())
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Invalid image: {e}")
         
     return await display_image(img, {"kind": "image", "name": file.filename or "Image"})
+
+
+@app.post("/api/display/layout")
+async def api_display_layout(layout: LayoutRequest):
+    """Render blocks (header, text, list, ... see layout.py) and send them to the display"""
+    img, warnings = render_layout(layout.blocks, generator)
+    response = await display_image(img, {"kind": "layout", "name": layout_name(layout.blocks)},
+                                   layout.hold_minutes)
+    return {**response, "warnings": warnings}
+
+
+@app.post("/api/layout/preview")
+async def api_preview_layout(layout: LayoutRequest):
+    """Render blocks to a PNG without sending them. Warnings about anything that
+    didn't fit are in the X-Layout-Warnings header (JSON list)."""
+    img, warnings = render_layout(layout.blocks, generator)
+    return Response(png_preview(img), media_type="image/png",
+                    headers={"X-Layout-Warnings": json.dumps(warnings)})
 
 
 @app.get("/api/display/current")
@@ -633,15 +766,7 @@ async def api_last_image():
     if last_image is None:
         raise HTTPException(status_code=404, detail="No image sent yet")
     
-    img = Image.frombytes('1', (DISPLAY_WIDTH, DISPLAY_HEIGHT), last_image)
-    img = img.rotate(90, expand=True)
-    
-    buf = io.BytesIO()
-    preview = img.resize((img.width * 2, img.height * 2), Image.Resampling.NEAREST)
-    preview.save(buf, format='PNG')
-    buf.seek(0)
-    
-    return StreamingResponse(buf, media_type="image/png")
+    return Response(png_preview(frame_to_image(last_image)), media_type="image/png")
 
 
 # ============================================================================

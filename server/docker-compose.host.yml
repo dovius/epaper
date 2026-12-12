@@ -1,0 +1,9 @@
+# Optional Linux host networking. Requires Compose support for !reset.
+# docker compose -f docker-compose.yml -f docker-compose.host.yml --profile tunnel config
+# The tunnel origin in this mode is http://127.0.0.1:8000, not service-name DNS.
+services:
+  epaper-server:
+    network_mode: host
+    ports: !reset []
+  cloudflared:
+    network_mode: host
