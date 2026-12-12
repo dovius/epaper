@@ -31,12 +31,13 @@ mkdir -p data
 ```
 
 Scene settings (API keys, city, rotation order, ...) live in
-`server/data/scene_config.json`, which is gitignored. Either configure the
-scenes in the dashboard after the first start, or restore the settings the
-owner used before (Finnhub key, OctoPrint URL and key) from git history:
+`server/data/scene_config.json`, which is gitignored. Configure scenes in the
+dashboard or restore a private backup, never credentials from public Git history.
+Notification/Agent Board/Digest state also lives beside that file. Use a private
+data directory owned by the service account, for example:
 
 ```bash
-git show b932b80:server/scene_config.json > data/scene_config.json
+chmod 700 data
 ```
 
 Start:
@@ -63,12 +64,23 @@ because they are in `./data`.
 Notes:
 - Keep port 8000 on the LAN. There is no authentication, except for the MCP
   endpoint `/mcp/` (section 4).
-- The default `bridge` network reaches LAN IPs (ESP32, OctoPrint) through NAT.
-  If it can't, set `DOCKER_NETWORK_MODE=host` in `.env` (Linux only).
+- The implicit project bridge network reaches LAN IPs through NAT and gives
+  both services shared service-name DNS. The tunnel can reach `epaper-server:8000`.
+- **Networking migration:** remove the obsolete `DOCKER_NETWORK_MODE` variable
+  from existing `.env` files; it no longer selects networking. For Linux host
+  networking, explicitly use the optional override on every Compose command:
+  `docker compose -f docker-compose.yml -f docker-compose.host.yml up -d --build`.
+  It puts both services in the host network and removes published ports (requires
+  Compose support for `!reset`; config-tested with v5.6.1). For a tunnel, add
+  `--profile tunnel` and set its origin to `http://127.0.0.1:8000` instead of the
+  service name. Neither host mode nor public MCP is enabled by default.
 - An older container named `epaper-server` from a previous setup is simply
   recreated by `up`. Old versions mounted a single `scene_config.json` file;
   this one mounts the `./data` directory.
 - Without Docker: `./run.sh` (creates `server/.venv`, needs Python 3.10+).
+  For a native service, use a private `SCENE_CONFIG` directory and a restrictive
+  service umask, for example systemd `UMask=0077`. The app does not change modes
+  or directory ownership for you; apply permissions appropriate to your service user.
 
 ## 2. Firmware (ESP32)
 
@@ -133,6 +145,34 @@ openssl rand -hex 32          # put the output in .env as MCP_TOKEN
 docker compose up -d
 ```
 
+Before starting, configure exact allowed Host and browser Origin values in `.env`.
+Reserved examples (replace them with your LAN/public endpoints):
+
+```dotenv
+MCP_PUBLIC=false
+MCP_ALLOWED_HOSTS=localhost,localhost:*,127.0.0.1:*,epaper-server:*,192.0.2.10:8000,epaper.example
+MCP_ALLOWED_ORIGINS=http://localhost:8000,http://192.0.2.10:8000,https://epaper.example
+```
+
+Compose explicitly forwards these settings, the token and the push interval; it
+does not forward unrelated `.env` secrets. Explicitly empty allowlists remain
+empty/denying, not defaults. Missing Origin is allowed for non-browser clients,
+but supplied Origins must match. Do not disable Host/Origin checks to make a
+connector work. `MCP_PUBLIC=true` is a separate unauthenticated opt-in that ignores
+the bearer token; leave it false for authenticated access. Public MCP still cannot
+run paid Digest or enable its paid schedule, and refresh limits still apply.
+
+Config-only verification in a clean source copy with no real `.env` or state:
+
+```bash
+docker compose --env-file /dev/null -p epaper-check --profile tunnel config --format json
+PYTHONPATH=. python -B tests/check_compose.py -v
+```
+
+The second check renders custom/empty/default settings and the host override,
+then verifies authenticated allowed-host success and unlisted-host rejection
+against the app in memory. It never starts containers or contacts a display.
+
 Checks:
 
 ```bash
@@ -162,7 +202,9 @@ Requirements: a domain on Cloudflare (the free plan is enough).
    without the path: the dashboard and REST API have no authentication, and
    `/api/scenes` shows the API keys. (The server also refuses everything but
    `/mcp/` from the tunnel, as a second line of defense.) With
-   `DOCKER_NETWORK_MODE=host` the service is `<host LAN IP>:8000` instead.
+   the explicit host-network override, the service is `http://127.0.0.1:8000`
+   instead. Add the public hostname and Origin to the allowlists above before
+   connecting; sharing a Docker network does not bypass MCP authentication or validation.
 3. Start the tunnel:
    ```bash
    docker compose --profile tunnel up -d
@@ -202,7 +244,7 @@ Check: the scene shows headlines and no Error badge.
 
 | Symptom | Likely cause and fix |
 |---------|---------------------|
-| Dashboard says **Offline** | Wrong `ESP32_IP`, ESP32 not on WiFi, or a different subnet. Check the IP on the display, `curl http://<ip>/api/status` from the host, then try `DOCKER_NETWORK_MODE=host`. |
+| Dashboard says **Offline** | Wrong `ESP32_IP`, ESP32 not on WiFi, or a different subnet. Check the IP on the display and reachability from the host; if needed use the explicit Linux host-network override above, not the obsolete environment variable. |
 | Container not healthy | `docker compose logs epaper-server`. Port 8000 already in use: change the left side of `ports`. |
 | Text in the images is tiny | The fonts weren't loaded. The logs must show `/app/fonts/IBMPlex...`, so build from a full checkout. |
 | Clock on the display is off by hours | `TZ` in `.env`, then `docker compose up -d`. |
@@ -211,6 +253,7 @@ Check: the scene shows headlines and no Error badge.
 | `pio run` fails on `Secrets.h` | Copy `Secrets.h.example` to `Secrets.h` (step 2). |
 | Panel stays blank after flashing | Check the wiring and look at `pio device monitor` for `[EPD] Busy timeout!`. |
 | `/mcp/` answers 503 | `MCP_TOKEN` isn't set in `.env`, then `docker compose up -d`. |
-| claude.ai can't connect to the connector | The URL must end in `/mcp/` and the header must be `Authorization: Bearer <MCP_TOKEN>`. `curl -X POST https://epaper.<domain>/mcp/` must give 401: 404 means the tunnel path is wrong, 502 that the tunnel can't reach the server (host network mode: use the LAN IP as the service). |
+| Authenticated `/mcp/` answers 421 / 403 | Configure the exact Host / supplied Origin in the allowlists and recreate the server; empty lists deny. Do not disable validation. |
+| claude.ai can't connect to the connector | The URL must end in `/mcp/` and the header must be `Authorization: Bearer <MCP_TOKEN>`. `curl -X POST https://epaper.<domain>/mcp/` must give 401: 404 means the tunnel path is wrong, 502 that the tunnel can't reach the server (host network mode: use the explicit override and loopback origin above). |
 | A tool says "The display was just updated" | MCP updates are limited to one per `MCP_MIN_PUSH_SECONDS` (10 s): every update is a full refresh. |
 | AI Digest shows "Last run failed" | Open the scene for the error: usually a missing or wrong API key, or no credit on the Anthropic account. |

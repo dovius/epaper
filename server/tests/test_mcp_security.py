@@ -278,7 +278,7 @@ class ToolPolicyTests(unittest.IsolatedAsyncioTestCase):
             for scene_id, enabled in (("weather", True), ("weather", False), ("digest", False)):
                 result = await call_tool(client, "set_scene_enabled", {"scene_id": scene_id, "enabled": enabled})
                 self.assertFalse(result["isError"])
-                module.scene_manager.update_scene_config.assert_called_with(scene_id, {"enabled": enabled})
+                module.scene_manager.update_scene_config.assert_called_with(scene_id, {"enabled": enabled, "in_rotation": enabled})
 
     async def test_token_mode_keeps_digest_available(self):
         module, scene = self.digest_app(MCP_TOKEN="test-only-token")

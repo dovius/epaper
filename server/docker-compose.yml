@@ -2,9 +2,8 @@ services:
   epaper-server:
     build: .
     container_name: epaper-server
-    # Use host network on Linux for direct LAN access
-    # On macOS, use bridged Colima (see README)
-    network_mode: ${DOCKER_NETWORK_MODE:-bridge}
+    # Both services use the implicit project network and service-name DNS.
+    # Linux host mode is an explicit docker-compose.host.yml override.
     ports:
       - "8000:8000"
     volumes:
@@ -17,9 +16,13 @@ services:
       - SCENE_CONFIG=/app/data/scene_config.json
       # Local time for the clock and timestamps (containers default to UTC)
       - TZ=${TZ:-Europe/Vilnius}
-      # Bearer token for the MCP endpoint /mcp/ (empty = MCP off)
+      # Bearer token for /mcp/ (empty = off unless MCP_PUBLIC=true)
       - MCP_TOKEN=${MCP_TOKEN:-}
       - MCP_MIN_PUSH_SECONDS=${MCP_MIN_PUSH_SECONDS:-10}
+      - MCP_PUBLIC=${MCP_PUBLIC:-false}
+      # Use '-' (not ':-'): explicitly empty allowlists must stay empty.
+      - MCP_ALLOWED_HOSTS=${MCP_ALLOWED_HOSTS-localhost,localhost:*,127.0.0.1,127.0.0.1:*,[::1],[::1]:*,epaper-server,epaper-server:*}
+      - MCP_ALLOWED_ORIGINS=${MCP_ALLOWED_ORIGINS-http://localhost:8000,http://127.0.0.1:8000,http://epaper-server:8000}
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import httpx; httpx.get('http://localhost:8000/api/device/config').raise_for_status()"]

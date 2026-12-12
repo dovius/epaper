@@ -78,6 +78,7 @@ class DeviceConfig(BaseModel):
 
 class SceneConfigUpdate(BaseModel):
     enabled: Optional[bool] = None
+    in_rotation: Optional[bool] = None
     interval: Optional[int] = None
     priority: Optional[int] = None
     settings: Optional[dict] = None
@@ -240,6 +241,7 @@ def frame_to_image(frame: bytes) -> Image.Image:
 
 generator = ImageGenerator()
 device_config = DeviceConfig()
+device_generation = 0
 scene_manager: Optional[SceneManager] = None
 last_image: Optional[bytes] = None
 last_update: Optional[datetime] = None
@@ -261,13 +263,17 @@ async def send_to_esp32(data: bytes, content: Optional[dict] = None, *, guard=No
     """Send raw image data to ESP32 and remember it as the last image"""
     global last_image, last_update, last_content, last_refresh_ms
 
-    url = f"http://{device_config.ip}:{device_config.port}/api/display/raw"
-
+    target_generation = device_generation
     if guard is None and scene_manager:
         scene_manager.reset_timer()  # Invalidate automatic work before a manual send queues.
     async with send_lock:
+        if target_generation != device_generation:
+            if guard is not None:
+                return None
+            raise RuntimeError("Display target changed while this image was queued; send it again for the new target.")
         if guard is not None and not guard():
             return None
+        url = f"http://{device_config.ip}:{device_config.port}/api/display/raw"
         if scene_manager and (content or {}).get('source') == 'mcp':
             scene_manager.check_mcp_push()
         started = time.perf_counter()
@@ -465,10 +471,16 @@ async def api_device_status():
 
 @app.post("/api/device/config")
 async def api_device_config(config: DeviceConfig):
-    """Update device configuration"""
-    global device_config
-    device_config = config
-    return {"status": "ok", "config": config.model_dump()}
+    """Change targets under the transport lock without inheriting another panel's frame."""
+    global device_config, device_generation, last_image, last_update, last_content, last_refresh_ms
+    async with send_lock:
+        if (config.ip, config.port) != (device_config.ip, device_config.port):
+            device_config = config
+            device_generation += 1
+            last_image = last_update = last_content = last_refresh_ms = None
+            if scene_manager:
+                scene_manager.retire_display()
+        return {"status": "ok", "config": device_config.model_dump()}
 
 
 @app.get("/api/device/config")

@@ -233,10 +233,9 @@ def build_mcp(ctx: ServerContext, *, public: bool = False) -> MCPServer:
 
     @mcp.tool(annotations=READ_ONLY)
     async def list_scenes() -> list[dict]:
-        """All scenes: whether they are in the rotation, their last error and their
+        """All scenes: enabled state, explicit rotation membership, last error and
         settings (API keys hidden)."""
         manager = ctx.scene_manager()
-        enabled = manager.get_enabled_scenes()
         scenes = []
         for scene in manager.scenes.values():
             info = scene.get_info()
@@ -247,7 +246,8 @@ def build_mcp(ctx: ServerContext, *, public: bool = False) -> MCPServer:
             }
             scenes.append({
                 "id": info["id"], "name": info["name"], "description": info["description"],
-                "in_rotation": info["id"] in enabled,
+                "enabled": info["config"]["enabled"],
+                "in_rotation": info["id"] in manager.rotation_order,
                 "last_error": info["last_error"], "last_data_at": info["last_data_at"],
                 "settings": settings,
             })
@@ -433,7 +433,7 @@ def build_mcp(ctx: ServerContext, *, public: bool = False) -> MCPServer:
         scene = get_scene("agent")
         scene.set_content(title, blocks)
         img, warnings = render_layout(scene.blocks(await scene.fetch_data()), gen)
-        if not scene.config.enabled:
+        if not scene.config.enabled or scene.id not in ctx.scene_manager().rotation_order:
             warnings.append("The Agent Board scene is not in the rotation "
                             "(add it with set_scene_enabled, scene_id 'agent')")
         if show_now:
@@ -479,12 +479,12 @@ def build_mcp(ctx: ServerContext, *, public: bool = False) -> MCPServer:
         scene_id: Annotated[str, Field(description="Scene id from list_scenes")],
         enabled: bool,
     ) -> str:
-        """Add a scene to the rotation or take it out.
+        """Explicitly enable and include a scene, or disable and exclude it.
         Public mode cannot enable AI Digest (it can start paid scheduled runs)."""
         if public and scene_id == "digest" and enabled:
             raise ToolError("Enabling AI Digest is disabled when MCP_PUBLIC=true: its schedule makes paid Anthropic calls")
         scene = get_scene(scene_id)
-        ctx.scene_manager().update_scene_config(scene_id, {"enabled": enabled})
+        ctx.scene_manager().update_scene_config(scene_id, {"enabled": enabled, "in_rotation": enabled})
         return f"{scene.name} {'added to' if enabled else 'removed from'} the rotation."
 
     return mcp

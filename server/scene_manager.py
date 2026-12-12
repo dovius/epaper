@@ -165,6 +165,17 @@ class SceneManager:
         await asyncio.gather(*tasks, return_exceptions=True)
         self._notification_task = None
 
+    def retire_display(self):
+        """The target changed; retire its frame/hold without resetting global MCP limits."""
+        self._display_owner += 1
+        self._displayed_notifications = ()
+        self._cleanup_attempted_owner = None
+        self._last_update = None
+        self._next_rotation = None
+        self.hold_until = None
+        self.reset_timer()
+        self._notification_changed.set()
+
     def check_mcp_push(self):
         """Cleanup must not open a second path around the MCP refresh limit."""
         wait = self._mcp_not_before - time.monotonic()
@@ -195,10 +206,12 @@ class SceneManager:
         """The common ownership gate, checked again under the transport lock."""
         if self._closing or generation != self._generation:
             return False
+        if self.hold_until and self.hold_until > datetime.now():
+            return False
         if owner is not None:
             return (owner == self._display_owner and bool(self._displayed_notifications)
                     and time.monotonic() >= self._cleanup_not_before)
-        return self.rotation_enabled and not (self.hold_until and self.hold_until > datetime.now())
+        return self.rotation_enabled
 
     async def _send_automatic(self, img, content, generation, owner=None):
         if not self._send_callback:
@@ -229,6 +242,8 @@ class SceneManager:
                 now = datetime.now()
                 if any(nid not in active for nid in self._displayed_notifications):
                     delay = max(0.0, self._cleanup_not_before - time.monotonic())
+                    if self.hold_until:
+                        delay = max(delay, (self.hold_until - now).total_seconds())
                     if delay == 0:
                         # One best-effort attempt per owned frame: an offline display
                         # must not create a retry storm or erase last-sent evidence.
@@ -354,6 +369,11 @@ class SceneManager:
         
         if 'enabled' in config_data:
             scene.config.enabled = config_data['enabled']
+        if 'in_rotation' in config_data:
+            if config_data['in_rotation'] and scene_id not in self.rotation_order:
+                self.rotation_order.append(scene_id)
+            elif not config_data['in_rotation']:
+                self.rotation_order = [sid for sid in self.rotation_order if sid != scene_id]
         if 'interval' in config_data:
             scene.config.interval = config_data['interval']
         if 'priority' in config_data:
@@ -387,6 +407,7 @@ class SceneManager:
         """Keep a manually sent image up for minutes, or one rotation interval (None)"""
         self.hold_until = datetime.now() + timedelta(minutes=minutes) if minutes else None
         self.reset_timer()
+        self._notification_changed.set()
     
     def release_hold(self):
         """End a hold: rotation continues one interval from now"""
@@ -402,12 +423,16 @@ class SceneManager:
                 if self.hold_until:
                     wait = max(1.0, (self.hold_until - datetime.now()).total_seconds())
                 self._next_rotation = datetime.now() + timedelta(seconds=wait)
+                countdown_generation = self._generation
                 try:
                     await asyncio.wait_for(self._timer_reset.wait(), wait)
                     continue  # Timer was reset, start counting again
                 except asyncio.TimeoutError:
                     pass
-                self.hold_until = None
+                if countdown_generation != self._generation:
+                    continue  # A newer manual hold/reset owns the next countdown.
+                if self.hold_until and self.hold_until <= datetime.now():
+                    self.hold_until = None
                 
                 if not self.rotation_enabled:
                     continue
