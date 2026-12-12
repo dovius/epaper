@@ -1,9 +1,9 @@
 """
 MCP server
 ==========
-Lets Claude (claude.ai, the Claude apps, Claude Code) control the display
-over the Model Context Protocol. app.py mounts it at /mcp/ behind a static
-bearer token (MCP_TOKEN). Over the Cloudflare tunnel only /mcp/ is reachable,
+Lets MCP clients control the display. app.py mounts it at /mcp/ behind a static
+bearer token (MCP_TOKEN), unless MCP_PUBLIC=true explicitly opts out of auth.
+Over the Cloudflare tunnel only /mcp/ is reachable,
 because the dashboard and the REST API have no authentication.
 """
 
@@ -35,7 +35,7 @@ from scenes import NotificationsScene
 logger = logging.getLogger(__name__)
 
 # Every update is a full e-paper refresh, so don't let an agent loop on it
-MIN_PUSH_SECONDS = float(os.environ.get("MCP_MIN_PUSH_SECONDS", "10"))
+MIN_PUSH_SECONDS = max(10.0, float(os.environ.get("MCP_MIN_PUSH_SECONDS", "10")))
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=False)
@@ -150,10 +150,11 @@ async def fetch_public_image(url: str) -> bytes:
 # Tools
 # ============================================================================
 
-def build_mcp(ctx: ServerContext) -> MCPServer:
+def build_mcp(ctx: ServerContext, *, public: bool = False) -> MCPServer:
     """Create the MCP server and its tools"""
     mcp = MCPServer("epaper", title="E-Paper display", instructions=INSTRUCTIONS)
     push_limit = RateLimit(MIN_PUSH_SECONDS, "The display")
+    push_lock = asyncio.Lock()
     digest_limit = RateLimit(600, "The digest")
     gen = ctx.generator
 
@@ -178,15 +179,17 @@ def build_mcp(ctx: ServerContext) -> MCPServer:
         return [Image(data=ctx.png_preview(img), format="png"), "\n".join(lines)]
 
     async def push(img, content: dict, hold_minutes: Optional[float] = None):
-        push_limit.check()
-        logger.info(f"MCP: showing {content.get('kind')} '{content.get('name')}'")
-        try:
-            await ctx.push_image(img, {**content, "source": "mcp"}, hold_minutes)
-        except Exception as e:
-            raise ToolError(f"The display at {ctx.device_address()} didn't take the image: "
-                            f"{e or type(e).__name__}") from e
-        finally:
-            push_limit.mark()
+        # One shared limit across sessions, including concurrent requests.
+        async with push_lock:
+            push_limit.check()
+            logger.info(f"MCP: showing {content.get('kind')} '{content.get('name')}'")
+            try:
+                await ctx.push_image(img, {**content, "source": "mcp"}, hold_minutes)
+            except Exception as e:
+                raise ToolError(f"The display at {ctx.device_address()} didn't take the image: "
+                                f"{e or type(e).__name__}") from e
+            finally:
+                push_limit.mark()
 
     def scene_content(scene) -> dict:
         return {"kind": "scene", "name": scene.name, "scene_id": scene.id}
@@ -448,7 +451,10 @@ def build_mcp(ctx: ServerContext) -> MCPServer:
     ) -> list:
         """Have the server write a new AI Digest now (the news headlines scene). It
         searches the web with the Claude API, takes a minute or two and costs the
-        owner roughly $0.15-0.30, so only do this when asked."""
+        owner roughly $0.15-0.30, so only do this when asked.
+        Disabled when MCP_PUBLIC=true."""
+        if public:
+            raise ToolError("refresh_digest is disabled when MCP_PUBLIC=true: it makes paid Anthropic calls")
         scene = get_scene("digest")
         problem = scene.not_ready()
         if problem:
@@ -471,7 +477,10 @@ def build_mcp(ctx: ServerContext) -> MCPServer:
         scene_id: Annotated[str, Field(description="Scene id from list_scenes")],
         enabled: bool,
     ) -> str:
-        """Add a scene to the rotation or take it out."""
+        """Add a scene to the rotation or take it out.
+        Public mode cannot enable AI Digest (it can start paid scheduled runs)."""
+        if public and scene_id == "digest" and enabled:
+            raise ToolError("Enabling AI Digest is disabled when MCP_PUBLIC=true: its schedule makes paid Anthropic calls")
         scene = get_scene(scene_id)
         ctx.scene_manager().update_scene_config(scene_id, {"enabled": enabled})
         return f"{scene.name} {'added to' if enabled else 'removed from'} the rotation."
@@ -484,21 +493,29 @@ def build_mcp(ctx: ServerContext) -> MCPServer:
 # ============================================================================
 
 class BearerAuth:
-    """ASGI wrapper: only requests with "Authorization: Bearer <MCP_TOKEN>" get
-    through. Without a token configured the endpoint is off."""
+    """Require a bearer token, or an explicit public-access opt-in.
+    Without either the endpoint is off."""
 
-    def __init__(self, app, token: str):
+    def __init__(self, app, token: str, *, public: bool = False):
         self.app = app
         self.expected = f"Bearer {token}".encode() if token else None
+        self.public = public
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
-            if self.expected is None:
-                response = JSONResponse({"error": "MCP is disabled: set MCP_TOKEN"}, status_code=503)
-                return await response(scope, receive, send)
-            header = dict(scope["headers"]).get(b"authorization", b"")
-            if not hmac.compare_digest(header, self.expected):
-                response = JSONResponse({"error": "Missing or wrong bearer token"}, status_code=401)
+            if not self.public:
+                if self.expected is None:
+                    response = JSONResponse({"error": "MCP is disabled: set MCP_TOKEN"}, status_code=503)
+                    return await response(scope, receive, send)
+                header = dict(scope["headers"]).get(b"authorization", b"")
+                if not hmac.compare_digest(header, self.expected):
+                    response = JSONResponse({"error": "Missing or wrong bearer token"}, status_code=401)
+                    return await response(scope, receive, send)
+            # The SDK checks the Origin allowlist, but treats an empty Origin as
+            # absent and only reads the first duplicate. Reject both ambiguities.
+            origins = [value for name, value in scope["headers"] if name == b"origin"]
+            if len(origins) > 1 or origins == [b""]:
+                response = JSONResponse({"error": "Invalid Origin header"}, status_code=403)
                 return await response(scope, receive, send)
         await self.app(scope, receive, send)
 

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Optional
 
 import httpx
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, UploadFile, File, Form
 from fastapi.responses import HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -26,6 +27,10 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 from mcp.server.transport_security import TransportSecuritySettings
 from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+# Native services need no ExecStart change. Explicit process/unit settings win.
+# Load before local imports, which also read MCP_MIN_PUSH_SECONDS/SCENE_CONFIG.
+load_dotenv(Path(__file__).parent / ".env", override=False)
 
 from layout import Block, HeaderBlock, TextBlock, layout_name, render_layout
 from mcp_server import BearerAuth, ServerContext, TunnelGuard, build_mcp
@@ -46,8 +51,18 @@ FRAME_BUFFER_SIZE = ((DISPLAY_WIDTH + 7) // 8) * DISPLAY_HEIGHT
 ESP32_DEFAULT_IP = os.environ.get("ESP32_IP", "192.168.1.231")
 TIMEOUT = 30
 
-# Bearer token for the MCP endpoint (/mcp/). Without it MCP is off.
+# MCP stays off without a token unless public access is explicitly enabled.
 MCP_TOKEN = os.environ.get("MCP_TOKEN", "")
+MCP_PUBLIC = os.environ.get("MCP_PUBLIC", "false").strip().lower() == "true"
+# Comma-separated allowlists. Public/LAN addresses must be explicitly configured.
+MCP_ALLOWED_HOSTS = [value.strip() for value in os.environ.get(
+    "MCP_ALLOWED_HOSTS",
+    "localhost,localhost:*,127.0.0.1,127.0.0.1:*,[::1],[::1]:*,epaper-server,epaper-server:*",
+).split(",") if value.strip()]
+MCP_ALLOWED_ORIGINS = [value.strip() for value in os.environ.get(
+    "MCP_ALLOWED_ORIGINS",
+    "http://localhost:8000,http://127.0.0.1:8000,http://epaper-server:8000",
+).split(",") if value.strip()]
 
 FONTS_DIR = Path(__file__).parent / "fonts"
 
@@ -329,13 +344,16 @@ mcp = build_mcp(ServerContext(
     device_address=lambda: f"{device_config.ip}:{device_config.port}",
     last_frame=lambda: frame_to_image(last_image) if last_image else None,
     png_preview=png_preview,
-))
-# Clients use /mcp/ (with the slash). The SDK's Host check (against DNS
-# rebinding) is off: requests arrive with the tunnel's domain or the NAS IP,
-# and a browser tricked by DNS rebinding can't send the bearer token anyway.
+), public=MCP_PUBLIC)
+# Clients use /mcp/ (with the slash). Validate Host and any supplied Origin in
+# both modes. Non-browser clients such as ChatGPT may omit Origin.
 mcp_app = mcp.streamable_http_app(
     streamable_http_path="/",
-    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    transport_security=TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=MCP_ALLOWED_HOSTS,
+        allowed_origins=MCP_ALLOWED_ORIGINS,
+    ),
 )
 
 
@@ -358,7 +376,9 @@ async def lifespan(app: FastAPI):
         scene_manager.start_rotation()
     digest_task = asyncio.create_task(scene_manager.scenes['digest'].schedule_loop())
     
-    if MCP_TOKEN:
+    if MCP_PUBLIC:
+        logger.warning("MCP PUBLIC at /mcp/: no authentication; refresh_digest is disabled")
+    elif MCP_TOKEN:
         logger.info("MCP enabled at /mcp/")
     else:
         logger.info("MCP disabled: set MCP_TOKEN to enable /mcp/")
@@ -397,7 +417,7 @@ static_dir.mkdir(exist_ok=True)
 if static_dir.exists():
     app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
-app.mount("/mcp", BearerAuth(mcp_app, MCP_TOKEN))
+app.mount("/mcp", BearerAuth(mcp_app, MCP_TOKEN, public=MCP_PUBLIC))
 # Through the Cloudflare tunnel only /mcp/ is reachable
 app.add_middleware(TunnelGuard)
 
